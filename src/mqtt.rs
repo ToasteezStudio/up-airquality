@@ -8,7 +8,9 @@
 //!   up-airquality/<sensor>/connection          online / offline: sensor connected to us (retained)
 //!   up-airquality/<sensor>/ring_brightness     ring LED brightness 0-100, last applied (retained)
 //!   up-airquality/<sensor>/ring_metric         CO2 / AQI, what the ring shows, last applied (retained)
-//!   up-airquality/<sensor>/<control>/set       commands: ring_brightness, ring_metric, locate
+//!   up-airquality/<sensor>/night_mode          night mode as JSON, last applied (retained)
+//!   up-airquality/<sensor>/<control>/set       commands: ring_brightness, ring_metric, night_mode,
+//!                                              night_start, night_end, night_brightness, locate
 //!   <prefix>/device/upaq_<sensor>/config       device discovery (retained)
 //!
 //! Discovery is re-sent after every (re)connect and whenever Home Assistant
@@ -20,10 +22,14 @@
 //! topics: they are read back from the broker at start and re-sent whenever
 //! the sensor reconnects (for example after a power cut or a factory reset).
 //!
+//! Night mode runs on the sensor's clock in local time, so on every connect,
+//! and whenever this host's UTC offset changes (DST), the sensor is also sent
+//! the host's current UTC offset (from `TZ` or `/etc/localtime`).
+//!
 //! Plain `mqtt://` only for now: rumqttc 0.25's TLS support depends on a
 //! rustls-webpki release with open advisories (see Cargo.toml).
 
-use crate::control::{parse_brightness, Command, Controls, RingMetric};
+use crate::control::{parse_brightness, Command, Controls, DayTime, NightMode, RingMetric};
 use crate::model::Reading;
 use anyhow::{bail, Context, Result};
 use percent_encoding::percent_decode_str;
@@ -83,6 +89,14 @@ const ENTITIES: [(&str, &str, Option<&str>, Option<&str>); 12] = [
 const RING_BRIGHTNESS: &str = "ring_brightness";
 const RING_METRIC: &str = "ring_metric";
 const LOCATE: &str = "locate";
+/// Retained night mode state, and the on/off command.
+const NIGHT_MODE: &str = "night_mode";
+const NIGHT_START: &str = "night_start";
+const NIGHT_END: &str = "night_end";
+const NIGHT_BRIGHTNESS: &str = "night_brightness";
+
+/// What Home Assistant's text entity accepts for a night mode time.
+const TIME_PATTERN: &str = "^([01]?[0-9]|2[0-3]):[0-5][0-9]$";
 
 /// Work waiting for the command worker; more than this and new work is dropped.
 const WORK_QUEUE: usize = 64;
@@ -92,6 +106,10 @@ const WORK_QUEUE: usize = 64;
 enum Change {
     RingBrightness(u8),
     RingMetric(RingMetric),
+    NightEnabled(bool),
+    NightStart(DayTime),
+    NightEnd(DayTime),
+    NightBrightness(u8),
     Locate,
 }
 
@@ -107,8 +125,10 @@ enum Work {
     },
     /// A command from MQTT.
     Change { id: String, change: Change },
-    /// The sensor (re)connected: send it the saved settings.
+    /// The sensor (re)connected: send it the time zone and saved settings.
     Connected(String),
+    /// A reading arrived: resend the time zone if the UTC offset changed.
+    Tick(String),
 }
 
 /// Settings a sensor has accepted. The sensor never reports them, so these
@@ -117,6 +137,7 @@ enum Work {
 struct Settings {
     brightness: Option<u8>,
     metric: Option<RingMetric>,
+    night: Option<NightMode>,
 }
 
 impl Settings {
@@ -129,14 +150,27 @@ impl Settings {
         if let Some(m) = self.metric {
             cmds.push(Command::RingMetric(m));
         }
+        if let Some(n) = self.night {
+            cmds.push(Command::NightMode(n));
+        }
         cmds
     }
 
-    /// The command for `change`.
+    /// The command for `change`. Night mode goes to the sensor as one block,
+    /// so a change to one field is merged into the accepted night mode.
     fn command_for(&self, change: Change) -> Command {
+        let night = |edit: &dyn Fn(&mut NightMode)| {
+            let mut n = self.night.unwrap_or_default();
+            edit(&mut n);
+            Command::NightMode(n)
+        };
         match change {
             Change::RingBrightness(b) => Command::RingBrightness(b),
             Change::RingMetric(m) => Command::RingMetric(m),
+            Change::NightEnabled(on) => night(&|n| n.enabled = on),
+            Change::NightStart(t) => night(&|n| n.start = t),
+            Change::NightEnd(t) => night(&|n| n.end = t),
+            Change::NightBrightness(b) => night(&|n| n.brightness = b),
             Change::Locate => Command::Locate,
         }
     }
@@ -146,7 +180,8 @@ impl Settings {
         match cmd {
             Command::RingBrightness(b) => self.brightness = Some(b),
             Command::RingMetric(m) => self.metric = Some(m),
-            Command::Locate => {}
+            Command::NightMode(n) => self.night = Some(n),
+            Command::Timezone(_) | Command::Locate => {}
         }
     }
 
@@ -156,7 +191,8 @@ impl Settings {
         let known = match cmd {
             Command::RingBrightness(_) => self.brightness.is_some(),
             Command::RingMetric(_) => self.metric.is_some(),
-            Command::Locate => return false,
+            Command::NightMode(_) => self.night.is_some(),
+            Command::Timezone(_) | Command::Locate => return false,
         };
         if !known {
             self.record(cmd);
@@ -170,7 +206,8 @@ fn setting_state(cmd: Command) -> Option<(&'static str, String)> {
     match cmd {
         Command::RingBrightness(b) => Some((RING_BRIGHTNESS, b.to_string())),
         Command::RingMetric(m) => Some((RING_METRIC, m.label().to_string())),
-        Command::Locate => None,
+        Command::NightMode(n) => Some((NIGHT_MODE, n.to_json().to_string())),
+        Command::Timezone(_) | Command::Locate => None,
     }
 }
 
@@ -336,6 +373,61 @@ fn discovery(prefix: &str, id: &str) -> (String, Value) {
             "availability_mode": "all",
         }),
     );
+    let night = |key: &str, platform: &str, name: &str, icon: &str, field: &str| {
+        json!({
+            "platform": platform,
+            "unique_id": format!("{object_id}_{key}"),
+            "name": name,
+            "icon": icon,
+            "entity_category": "config",
+            "state_topic": topic(id, NIGHT_MODE),
+            "value_template": format!("{{{{ value_json.{field} }}}}"),
+            "command_topic": topic(id, &format!("{key}/set")),
+            "availability": available,
+            "availability_mode": "all",
+        })
+    };
+    let mut c = night(
+        NIGHT_MODE,
+        "switch",
+        "Night mode",
+        "mdi:weather-night",
+        "enabled",
+    );
+    c["value_template"] = json!("{{ 'ON' if value_json.enabled else 'OFF' }}");
+    components.insert(NIGHT_MODE.to_string(), c);
+    for (key, name, icon, field) in [
+        (
+            NIGHT_START,
+            "Night mode start",
+            "mdi:weather-sunset-down",
+            "start",
+        ),
+        (NIGHT_END, "Night mode end", "mdi:weather-sunset-up", "end"),
+    ] {
+        let mut c = night(key, "text", name, icon, field);
+        c["pattern"] = json!(TIME_PATTERN);
+        c["min"] = json!(4);
+        c["max"] = json!(5);
+        components.insert(key.to_string(), c);
+    }
+    let mut c = night(
+        NIGHT_BRIGHTNESS,
+        "number",
+        "Night mode brightness",
+        "mdi:brightness-4",
+        "brightness",
+    );
+    for (k, v) in [
+        ("min", json!(0)),
+        ("max", json!(100)),
+        ("step", json!(1)),
+        ("mode", json!("slider")),
+        ("unit_of_measurement", json!("%")),
+    ] {
+        c[k] = v;
+    }
+    components.insert(NIGHT_BRIGHTNESS.to_string(), c);
     let payload = json!({
         "device": device,
         "origin": {
@@ -441,6 +533,8 @@ async fn run(
                     }
                     publish_state(&client, &id, &reading);
                     ids.insert(slug(&id), id.clone());
+                    // Dropped if the queue is full; the next reading retries.
+                    let _ = work.try_send(Work::Tick(id.clone()));
                     latest.insert(id, reading);
                 }
                 Some(Msg::Connection(id, connected)) => {
@@ -477,7 +571,7 @@ async fn on_connect(client: AsyncClient, ha_status: String, connections: Vec<(St
         client
             .publish(format!("{BASE}/status"), QoS::AtLeastOnce, true, "online")
             .await?;
-        let filters = [RING_BRIGHTNESS, RING_METRIC, "+/set"]
+        let filters = [RING_BRIGHTNESS, RING_METRIC, NIGHT_MODE, "+/set"]
             .map(|leaf| SubscribeFilter::new(format!("{BASE}/+/{leaf}"), QoS::AtLeastOnce));
         client.subscribe_many(filters).await?;
         client.subscribe(ha_status, QoS::AtLeastOnce).await?;
@@ -518,6 +612,10 @@ fn on_publish(
         let setting = match leaf {
             RING_BRIGHTNESS => parse_brightness(&payload).map(Command::RingBrightness),
             RING_METRIC => RingMetric::from_label(&payload).map(Command::RingMetric),
+            NIGHT_MODE => serde_json::from_str::<Value>(&payload)
+                .ok()
+                .and_then(|v| NightMode::from_json(&v))
+                .map(Command::NightMode),
             _ => None,
         }?;
         return Some(Work::Saved {
@@ -538,6 +636,10 @@ fn on_publish(
     let change = match leaf {
         RING_BRIGHTNESS => parse_brightness(&payload).map(Change::RingBrightness),
         RING_METRIC => RingMetric::from_label(&payload).map(Change::RingMetric),
+        NIGHT_MODE => parse_switch(&payload).map(Change::NightEnabled),
+        NIGHT_START => DayTime::parse(&payload).map(Change::NightStart),
+        NIGHT_END => DayTime::parse(&payload).map(Change::NightEnd),
+        NIGHT_BRIGHTNESS => parse_brightness(&payload).map(Change::NightBrightness),
         // Not any payload: clearing a retained topic publishes an empty one.
         LOCATE => (payload == "PRESS").then_some(Change::Locate),
         _ => None,
@@ -550,6 +652,19 @@ fn on_publish(
         id: id.clone(),
         change,
     })
+}
+
+fn parse_switch(payload: &str) -> Option<bool> {
+    match payload.trim() {
+        "ON" => Some(true),
+        "OFF" => Some(false),
+        _ => None,
+    }
+}
+
+/// This host's current UTC offset in minutes, DST included.
+fn local_offset_minutes() -> i32 {
+    jiff::ZonedDateTime::now().offset().seconds() / 60
 }
 
 fn queue_work(queue: &mpsc::Sender<Work>, work: Work) {
@@ -566,6 +681,8 @@ struct Worker {
     controls: Arc<Controls>,
     /// Settings by sensor slug: accepted by the sensor, or stored on the broker.
     settings: BTreeMap<String, Settings>,
+    /// UTC offset each sensor accepted, by sensor id.
+    zones: BTreeMap<String, i32>,
 }
 
 impl Worker {
@@ -574,6 +691,7 @@ impl Worker {
             client,
             controls,
             settings: BTreeMap::new(),
+            zones: BTreeMap::new(),
         }
     }
 
@@ -615,6 +733,8 @@ impl Worker {
                 }
             }
             Work::Connected(id) => {
+                self.zones.remove(&id);
+                self.update_timezone(&id).await;
                 let saved = self
                     .settings
                     .get(&slug(&id))
@@ -627,6 +747,24 @@ impl Worker {
                     self.send(&id, cmd).await;
                 }
             }
+            Work::Tick(id) => {
+                let sent = self.zones.get(&id).copied();
+                if self.controls.is_connected(&id) && sent != Some(local_offset_minutes()) {
+                    if sent.is_some() {
+                        tracing::info!(sensor = %id, "UTC offset changed; updating the sensor");
+                    }
+                    self.update_timezone(&id).await;
+                }
+            }
+        }
+    }
+
+    /// Send this host's UTC offset. It is recorded only once accepted, so a
+    /// failure is retried on the next reading.
+    async fn update_timezone(&mut self, id: &str) {
+        let offset = local_offset_minutes();
+        if self.send(id, Command::Timezone(offset)).await {
+            self.zones.insert(id.to_string(), offset);
         }
     }
 
@@ -696,7 +834,7 @@ mod tests {
         assert!(p["origin"]["name"].is_string());
 
         let c = p["components"].as_object().unwrap();
-        assert_eq!(c.len(), 15);
+        assert_eq!(c.len(), 19);
         let co2 = &c["co2"];
         assert_eq!(co2["platform"], "sensor");
         assert_eq!(co2["device_class"], "carbon_dioxide");
@@ -710,7 +848,7 @@ mod tests {
 
         let ids: std::collections::BTreeSet<_> =
             c.values().map(|v| v["unique_id"].to_string()).collect();
-        assert_eq!(ids.len(), 15, "unique_ids must be unique");
+        assert_eq!(ids.len(), 19, "unique_ids must be unique");
     }
 
     #[test]
@@ -733,7 +871,26 @@ mod tests {
             c["locate"]["command_topic"],
             "up-airquality/02aabbccddee/locate/set"
         );
-        for key in ["ring_brightness", "ring_metric", "locate"] {
+        let n = &c["night_mode"];
+        assert_eq!(n["platform"], "switch");
+        assert_eq!(n["state_topic"], "up-airquality/02aabbccddee/night_mode");
+        assert_eq!(
+            n["command_topic"],
+            "up-airquality/02aabbccddee/night_mode/set"
+        );
+        assert_eq!(c["night_start"]["platform"], "text");
+        assert_eq!(c["night_start"]["pattern"], TIME_PATTERN);
+        assert_eq!(c["night_end"]["value_template"], "{{ value_json.end }}");
+        assert_eq!(c["night_brightness"]["platform"], "number");
+        for key in [
+            "ring_brightness",
+            "ring_metric",
+            "locate",
+            "night_mode",
+            "night_start",
+            "night_end",
+            "night_brightness",
+        ] {
             assert_eq!(c[key]["entity_category"], "config", "{key}");
             assert_eq!(c[key]["availability_mode"], "all", "{key}");
             assert_eq!(
@@ -787,29 +944,55 @@ mod tests {
         assert_eq!(on_publish(&ids, &set, b"400", false), None);
         let other = "up-airquality/aabbccddeeff/locate/set";
         assert_eq!(on_publish(&ids, other, b"PRESS", false), None);
-        assert_eq!(
-            on_publish(&ids, &t("ring_metric/set"), b"AQI", false),
-            change(Change::RingMetric(RingMetric::Aqi))
-        );
-        assert_eq!(on_publish(&ids, &t("ring_metric/set"), b"co2", false), None);
-        assert_eq!(
-            on_publish(&ids, &t("locate/set"), b"PRESS", false),
-            change(Change::Locate)
-        );
-        // Clearing a retained locate topic must not blink the LED.
-        assert_eq!(on_publish(&ids, &t("locate/set"), b"", false), None);
+        for (leaf, payload, expected) in [
+            ("night_mode/set", "ON", Change::NightEnabled(true)),
+            (
+                "night_start/set",
+                "23:15",
+                Change::NightStart(DayTime::new(23, 15).unwrap()),
+            ),
+            (
+                "night_end/set",
+                "07:00",
+                Change::NightEnd(DayTime::new(7, 0).unwrap()),
+            ),
+            ("night_brightness/set", "0", Change::NightBrightness(0)),
+            ("locate/set", "PRESS", Change::Locate),
+        ] {
+            assert_eq!(
+                on_publish(&ids, &t(leaf), payload.as_bytes(), false),
+                change(expected)
+            );
+        }
+        for (leaf, bad) in [
+            ("night_start/set", "25:00"),
+            ("night_mode/set", "on"),
+            ("night_brightness/set", "101"),
+            // Clearing a retained locate topic must not blink the LED.
+            ("locate/set", ""),
+        ] {
+            assert_eq!(
+                on_publish(&ids, &t(leaf), bad.as_bytes(), false),
+                None,
+                "{leaf}"
+            );
+        }
 
         // Stored settings arrive retained; our own updates echo back without
         // the flag and are ignored.
+        let n = NightMode::default().to_json().to_string();
         assert_eq!(
-            on_publish(&ids, &t("ring_brightness"), b"30", true),
+            on_publish(&ids, &t("night_mode"), n.as_bytes(), true),
             Some(Work::Saved {
                 slug: "1c0b8b232f6d".to_string(),
                 id: Some("1C0B8B232F6D".to_string()),
-                setting: Command::RingBrightness(30),
+                setting: Command::NightMode(NightMode::default()),
             })
         );
-        assert_eq!(on_publish(&ids, &t("ring_brightness"), b"30", false), None);
+        assert_eq!(
+            on_publish(&ids, &t("night_mode"), n.as_bytes(), false),
+            None
+        );
         assert_eq!(
             on_publish(&BTreeMap::new(), &t("ring_metric"), b"AQI", true),
             Some(Work::Saved {
@@ -821,18 +1004,39 @@ mod tests {
     }
 
     #[test]
-    fn settings_record_and_restore() {
+    fn changes_build_on_accepted_settings() {
         let mut s = Settings::default();
-        assert_eq!(
-            s.command_for(Change::RingBrightness(70)),
-            Command::RingBrightness(70)
-        );
+        let night = |cmd| match cmd {
+            Command::NightMode(n) => n,
+            other => panic!("{other:?}"),
+        };
+
+        // Unset fields start from the defaults.
+        let start = s.command_for(Change::NightStart(DayTime::new(23, 15).unwrap()));
+        assert_eq!(night(start).start, DayTime::new(23, 15).unwrap());
+        assert_eq!(night(start).end, NightMode::default().end);
+        assert!(!night(start).enabled);
+
+        // Once accepted, the next change builds on it.
+        s.record(start);
+        let end = night(s.command_for(Change::NightEnd(DayTime::new(7, 0).unwrap())));
+        assert_eq!(end.start, DayTime::new(23, 15).unwrap());
+        assert_eq!(end.end, DayTime::new(7, 0).unwrap());
+
+        // A change the sensor did not accept is not built on.
+        let _failed = s.command_for(Change::NightEnabled(true));
+        assert!(!night(s.command_for(Change::NightBrightness(5))).enabled);
+
         // A stored setting fills a gap but never replaces a known one.
+        let stored = NightMode {
+            enabled: true,
+            ..NightMode::default()
+        };
+        assert!(!s.restore(Command::NightMode(stored)));
+        assert_eq!(s.night, Some(night(start)));
         assert!(s.restore(Command::RingBrightness(30)));
         assert!(!s.restore(Command::RingBrightness(80)));
         assert_eq!(s.brightness, Some(30));
-        s.record(Command::RingBrightness(70));
-        assert_eq!(s.brightness, Some(70));
         assert!(!s.restore(Command::Locate));
     }
 
@@ -842,14 +1046,23 @@ mod tests {
         let s = Settings {
             brightness: Some(30),
             metric: Some(RingMetric::Aqi),
+            night: Some(NightMode::default()),
         };
         assert_eq!(
             s.commands(),
             vec![
                 Command::RingBrightness(30),
                 Command::RingMetric(RingMetric::Aqi),
+                Command::NightMode(NightMode::default()),
             ]
         );
+        let (leaf, value) = setting_state(Command::NightMode(NightMode::default())).unwrap();
+        assert_eq!(leaf, "night_mode");
+        assert_eq!(
+            serde_json::from_str::<Value>(&value).unwrap(),
+            NightMode::default().to_json()
+        );
+        assert_eq!(setting_state(Command::Timezone(-300)), None);
         assert_eq!(
             setting_state(Command::RingBrightness(30)),
             Some(("ring_brightness", "30".to_string()))

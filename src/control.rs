@@ -1,4 +1,5 @@
-//! Console -> device requests: ring LED settings and locate.
+//! Console -> device requests: ring LED settings, night mode, time zone and
+//! locate.
 //!
 //! The sensor only takes settings from its console, over the WebSocket it
 //! opened to us. Each live connection registers here under its sensor id;
@@ -12,6 +13,7 @@
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -50,12 +52,90 @@ impl RingMetric {
     }
 }
 
+/// A time of day in the sensor's local time, written `H:MM` as the firmware
+/// does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DayTime(u16);
+
+impl DayTime {
+    pub fn new(hour: u16, minute: u16) -> Option<Self> {
+        (hour < 24 && minute < 60).then_some(Self(hour * 60 + minute))
+    }
+
+    /// Parse `H:MM` or `HH:MM`.
+    pub fn parse(s: &str) -> Option<Self> {
+        let (h, m) = s.trim().split_once(':')?;
+        let digits = |p: &str| p.bytes().all(|b| b.is_ascii_digit());
+        if !(1..=2).contains(&h.len()) || m.len() != 2 || !digits(h) || !digits(m) {
+            return None;
+        }
+        Self::new(h.parse().ok()?, m.parse().ok()?)
+    }
+}
+
+impl fmt::Display for DayTime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{:02}", self.0 / 60, self.0 % 60)
+    }
+}
+
+/// Night mode: between `start` and `end` the ring LED runs at `brightness`.
+/// The times are the sensor's local time, so it needs [`Command::Timezone`]
+/// and a set clock (see `timeSync` in docs/PROTOCOL.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NightMode {
+    pub enabled: bool,
+    pub start: DayTime,
+    pub end: DayTime,
+    /// 0-100 %.
+    pub brightness: u8,
+}
+
+impl Default for NightMode {
+    /// Off, 22:00-6:00 at 10 % (the firmware's own example).
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start: DayTime(22 * 60),
+            end: DayTime(6 * 60),
+            brightness: 10,
+        }
+    }
+}
+
+impl NightMode {
+    pub fn to_json(self) -> Value {
+        json!({
+            "enabled": self.enabled,
+            "start": self.start.to_string(),
+            "end": self.end.to_string(),
+            "brightness": self.brightness,
+        })
+    }
+
+    pub fn from_json(v: &Value) -> Option<Self> {
+        Some(Self {
+            enabled: v.get("enabled")?.as_bool()?,
+            start: DayTime::parse(v.get("start")?.as_str()?)?,
+            end: DayTime::parse(v.get("end")?.as_str()?)?,
+            brightness: u8::try_from(v.get("brightness")?.as_u64()?)
+                .ok()
+                .filter(|b| *b <= 100)?,
+        })
+    }
+}
+
 /// A command for one sensor.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Command {
     /// Ring LED brightness, 0-100 %.
     RingBrightness(u8),
     RingMetric(RingMetric),
+    /// All four night mode settings, sent together.
+    NightMode(NightMode),
+    /// The sensor's UTC offset in minutes, DST included (night mode runs on
+    /// local time; the sensor has no time zone rules of its own).
+    Timezone(i32),
     /// Blink the status LED for a few seconds.
     Locate,
 }
@@ -66,6 +146,19 @@ impl Command {
         match self {
             Command::RingBrightness(b) => ("setConfig", json!({ "ringLedBrightness": b })),
             Command::RingMetric(m) => ("setConfig", json!({ "ringLedMetric": m as u8 })),
+            Command::NightMode(n) => (
+                "setConfig",
+                json!({
+                    "nightModeEnabled": n.enabled,
+                    "nightModeStartTime": n.start.to_string(),
+                    "nightModeEndTime": n.end.to_string(),
+                    "nightModeBrightness": n.brightness,
+                }),
+            ),
+            Command::Timezone(minutes) => (
+                "setConfig",
+                json!({ "timezoneMinute": minutes, "timezoneDst": 0 }),
+            ),
             Command::Locate => (
                 "locate",
                 json!({ "isIndicatorEnabled": true, "duration": LOCATE_MS }),
@@ -209,6 +302,50 @@ mod tests {
         let (action, body) = Command::Locate.request();
         assert_eq!(action, "locate");
         assert_eq!(body["isIndicatorEnabled"], true);
+    }
+
+    #[test]
+    fn parses_day_times() {
+        assert_eq!(DayTime::parse("22:00"), DayTime::new(22, 0));
+        assert_eq!(DayTime::parse(" 6:05 "), DayTime::new(6, 5));
+        assert_eq!(DayTime::parse("06:05").unwrap().to_string(), "6:05");
+        assert_eq!(DayTime::parse("0:00").unwrap().to_string(), "0:00");
+        for bad in [
+            "", "24:00", "7:60", "7", "7:5", "+7:05", "123:00", "7:05:00", "a:00",
+        ] {
+            assert_eq!(DayTime::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn night_mode_requests() {
+        let n = NightMode {
+            enabled: true,
+            start: DayTime::new(22, 30).unwrap(),
+            end: DayTime::new(6, 0).unwrap(),
+            brightness: 5,
+        };
+        assert_eq!(
+            Command::NightMode(n).request(),
+            (
+                "setConfig",
+                json!({
+                    "nightModeEnabled": true,
+                    "nightModeStartTime": "22:30",
+                    "nightModeEndTime": "6:00",
+                    "nightModeBrightness": 5,
+                })
+            )
+        );
+        assert_eq!(NightMode::from_json(&n.to_json()), Some(n));
+        assert_eq!(NightMode::from_json(&json!({ "enabled": true })), None);
+        let mut v = n.to_json();
+        v["brightness"] = json!(101);
+        assert_eq!(NightMode::from_json(&v), None);
+        assert_eq!(
+            Command::Timezone(-300).request().1,
+            json!({ "timezoneMinute": -300, "timezoneDst": 0 })
+        );
     }
 
     #[test]

@@ -155,6 +155,19 @@ the head and an empty body.
   so far. The change is reported to apply regardless (firmware 1.0.19),
   so the bridge treats -61 as success for `setConfig` only. A distinct error
   for a rejected value has not been seen yet.
+- Night mode: `setConfig` body
+  `{"nightModeEnabled":true,"nightModeStartTime":"22:00","nightModeEndTime":"6:00","nightModeBrightness":10}`
+  (times as `"H:MM"` strings, brightness 0-100). The ring dims to the night
+  brightness at the start time and returns at the end time, on the device's
+  local clock. Times sent as integer minutes did nothing. Only all four keys
+  together have been tested.
+- Time zone: `setConfig` body `{"timezoneMinute":-300,"timezoneDst":0}` (UTC
+  offset in minutes; `timezoneDst` is added on top). Takes effect at once: a
+  night window that matched in UTC ended as soon as the offset was set. The
+  device has no DST rules, so the console must resend the offset when it
+  changes.
+- Night mode and the time zone need the device clock, which is only set by a
+  `timeSync` answer carrying `errorCode:0` (see section 4).
 - In CO2 mode the ring is green below ~800 ppm, yellow to ~1200 ppm and orange
   above (seen while CO2 fell from ~1950 ppm).
 

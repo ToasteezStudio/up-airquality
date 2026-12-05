@@ -194,12 +194,20 @@ UPAQ_MQTT_URL='mqtt://<user>:<password>@<broker>:1883' \
 - Readings are also published as JSON on `up-airquality/<mac>/state`, for
   anything else that speaks MQTT.
 - Controls, under the device's configuration: **Ring brightness** (0-100 %),
-  **Ring shows** (CO2 or AQI) and **Locate**, which blinks the status LED for
+  **Ring shows** (CO2 or AQI), **Night mode** (on/off, **start** and **end**
+  as `H:MM`, and **brightness**) and **Locate**, which blinks the status LED for
   10 seconds. They go to the sensor over its console connection, so they show
   as unavailable while it isn't connected. The sensor doesn't report its
   settings, so the last applied values are kept retained on
-  `up-airquality/<mac>/ring_brightness` and `.../ring_metric` and sent again
-  whenever the sensor reconnects.
+  `up-airquality/<mac>/ring_brightness`, `.../ring_metric` and
+  `.../night_mode` and sent again whenever the sensor reconnects.
+- Night mode times are local time. The sensor has no time zone rules, so the
+  bridge sends it this host's UTC offset (from `TZ` or `/etc/localtime`) on
+  every connect and again when it changes for DST. In a container, set `TZ`
+  (for example `America/New_York`) and provide the zoneinfo database (the
+  `tzdata` package, or mount `/usr/share/zoneinfo`); without it the offset
+  falls back to UTC. Other MQTT clients can publish to
+  `up-airquality/<mac>/<control>/set` as well.
 - Special characters in the user name or password must be percent-encoded in
   the URL (`@` → `%40`, `:` → `%3A`).
 
@@ -239,8 +247,8 @@ Designed for a trusted home or office LAN:
 - **MQTT.** Use a broker account with a password, and keep the broker on a
   network you trust: MQTT over TLS isn't supported yet, so readings and the
   broker password travel unencrypted. Credentials are never logged. Anyone who
-  can publish to the broker can change the ring LED settings and blink the
-  status LED through the `/set` topics. Nothing else on the sensor is
+  can publish to the broker can change the ring LED and night mode settings
+  and blink the status LED through the `/set` topics. Nothing else on the sensor is
   reachable over MQTT.
 
 ## Optional: history (TimescaleDB) + Grafana + Prometheus
