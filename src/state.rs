@@ -75,13 +75,20 @@ impl Metrics {
         }
         if let Some(tx) = &self.mqtt {
             // Same policy: the publisher re-sends the latest state on reconnect.
-            let _ = tx.try_send((id.to_string(), reading.clone()));
+            let _ = tx.try_send(crate::mqtt::Msg::Reading(id.to_string(), reading.clone()));
         }
         let s = g.entry(id.to_string()).or_default();
         s.last = Some(reading);
         s.updated_ms = now_ms();
         s.count += 1;
         s.peer = Some(peer.to_string());
+    }
+
+    /// Sensor `id` connected to the console (and can take requests) or left.
+    pub fn set_connected(&self, id: &str, connected: bool) {
+        if let Some(tx) = &self.mqtt {
+            let _ = tx.try_send(crate::mqtt::Msg::Connection(id.to_string(), connected));
+        }
     }
 
     pub fn snapshot(&self) -> Snapshot {

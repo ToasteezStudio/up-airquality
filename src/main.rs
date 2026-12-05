@@ -10,6 +10,7 @@
 
 mod client;
 mod console;
+mod control;
 mod http;
 mod model;
 mod mqtt;
@@ -81,14 +82,15 @@ fn setting(flag: &Option<String>, env: &str) -> Option<String> {
 
 /// Build the shared metrics state, wiring in a Postgres writer (--pg or
 /// UPAQ_PG_DSN) and an MQTT publisher (--mqtt or UPAQ_MQTT_URL) when set.
-fn make_state(cli: &Cli) -> Result<Arc<state::Metrics>> {
+/// The MQTT publisher also takes ring LED / locate commands for `controls`.
+fn make_state(cli: &Cli, controls: &Arc<control::Controls>) -> Result<Arc<state::Metrics>> {
     let mut metrics = state::Metrics::new();
     if let Some(dsn) = setting(&cli.pg, "UPAQ_PG_DSN") {
         tracing::info!("persisting readings to Postgres/Timescale");
         metrics = metrics.with_writer(pg::spawn(dsn));
     }
     if let Some(url) = setting(&cli.mqtt, "UPAQ_MQTT_URL") {
-        let tx = mqtt::spawn(&url, cli.mqtt_discovery_prefix.clone())
+        let tx = mqtt::spawn(&url, cli.mqtt_discovery_prefix.clone(), controls.clone())
             .context("starting the MQTT publisher")?;
         metrics = metrics.with_mqtt(tx);
     }
@@ -165,28 +167,29 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Serve => {
-            let state = make_state(&cli)?;
+            let controls = Arc::new(control::Controls::new());
+            let state = make_state(&cli, &controls)?;
             let cert = Arc::new(console::generate_cert()?);
             spawn_http(state.clone(), cli.http_port);
             let allowed = cli.host.iter().copied().map(IpAddr::V4).collect();
-            console::serve(cert, state, allowed).await?;
+            console::serve(cert, state, controls, allowed).await?;
         }
         Cmd::Run {
             console_ip,
             pin_cert,
         } => {
             let hosts = cli.hosts()?.to_vec();
-            let state = make_state(&cli)?;
+            let controls = Arc::new(control::Controls::new());
+            let state = make_state(&cli, &controls)?;
             let cert = Arc::new(console::generate_cert()?);
 
             spawn_http(state.clone(), cli.http_port);
             let server_cert = cert.clone();
             let server_state = state.clone();
             let allowed = hosts.iter().copied().map(IpAddr::V4).collect();
-            let server =
-                tokio::spawn(
-                    async move { console::serve(server_cert, server_state, allowed).await },
-                );
+            let server = tokio::spawn(async move {
+                console::serve(server_cert, server_state, controls, allowed).await
+            });
 
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 

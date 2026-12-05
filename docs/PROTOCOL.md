@@ -120,9 +120,21 @@ received a live `readingEvent` stream. Resolved:
   completed the handshake.
 - **No `fingerprint` pinning needed.** We sent no `fingerprint` in `/api/adopt`
   and the device connected fine.
-- **`timeSync`**: device sends it right after connect; our response
-  `{t0,t1,t2}` (echoing id, `type:"response"`, `action:"timeSync"`) was accepted
-  (no re-request loop).
+- **`timeSync`**: device sends it right after connect, `t0` = its wall clock in
+  ms. Answer `{t0,t1,t2}` (ms, echoing id, `type:"response"`,
+  `action:"timeSync"`) **with `"errorCode":0,"error":"Success [0]"` in the
+  head**. Without the success code the device does not re-request, but it
+  silently ignores the answer: its clock stays at uptime since 1970 (`t0` on
+  the next connect equals uptime), so anything time-based, such as night mode,
+  never fires. With it, the next connect's `t0` is within ~30 ms of real time.
+- The device sends another `timeSync` after every `setConfig`. Answer **only
+  the first one per connection** with the success code; answer the rest
+  without it (ignored). When a burst of answers is applied (several
+  `setConfig` in a row), the device clock can step back while a later request
+  is in flight; the device's round trip (`t2 + rtt/2`) then comes out negative
+  in unsigned arithmetic and its clock jumps ~2^63 µs (~292,000 years) ahead.
+  Seen repeatedly: `t0` on the next connect = real time + 9223372036854667 ms.
+  One success answer per connection kept the clock right across 4 reconnects.
 - **First adopt** arrives with `x-mode:0` and `x-token` = a device-chosen UUID
   (not the adopt `token` we sent); reconnects are expected to use `x-mode:1`+`x-key`.
 - Dial-back headers seen: `x-adopted:false`, `x-sysid:aea6`, `x-type`,
@@ -131,7 +143,35 @@ received a live `readingEvent` stream. Resolved:
   `pm2p5,pm10p0,voc,nox,vape` (PM1/PM4/tvoc may be omitted). Emitted every few
   seconds.
 
+## 5. Console → device requests (confirmed live 2026-12-05, firmware 1.0.12)
+Sent over the open connection with head
+`{"timestamp":ms,"id":"<uuid>","type":"request","action":"…"}`; the device
+answers with `type:"response"` and the same `id`, with `errorCode`/`error` in
+the head and an empty body.
+- `locate` body `{"isIndicatorEnabled":true,"duration":<ms>}` →
+  `errorCode 0`, `"Success [0]"`; the status LED blinks.
+- `setConfig` body `{"ringLedBrightness":<0-100>}` or `{"ringLedMetric":<0|1>}`
+  (0 = CO2, 1 = AQI) → `errorCode -61`, `"error":" [195]"` on every call seen
+  so far. The change is reported to apply regardless (firmware 1.0.19),
+  so the bridge treats -61 as success for `setConfig` only. A distinct error
+  for a rejected value has not been seen yet.
+- Night mode: `setConfig` body
+  `{"nightModeEnabled":true,"nightModeStartTime":"22:00","nightModeEndTime":"6:00","nightModeBrightness":10}`
+  (times as `"H:MM"` strings, brightness 0-100). The ring dims to the night
+  brightness at the start time and returns at the end time, on the device's
+  local clock. Times sent as integer minutes did nothing. Only all four keys
+  together have been tested.
+- Time zone: `setConfig` body `{"timezoneMinute":-300,"timezoneDst":0}` (UTC
+  offset in minutes; `timezoneDst` is added on top). Takes effect at once: a
+  night window that matched in UTC ended as soon as the offset was set. The
+  device has no DST rules, so the console must resend the offset when it
+  changes.
+- Night mode and the time zone need the device clock, which is only set by a
+  `timeSync` answer carrying `errorCode:0` (see section 4).
+- In CO2 mode the ring is green below ~800 ppm, yellow to ~1200 ppm and orange
+  above (seen while CO2 fell from ~1950 ppm).
+
 ### Still open
 - `/api/adopt` vs `/api/adopt/layer3` body differences (we used `/api/adopt`).
 - Reconnect path (`x-mode:1`/`x-key`) not yet exercised.
-- Console→device actions (`setConfig`, `locate`, `factoryReset`, …) not yet sent.
+- Other console→device actions (`setRingLedColor`, `factoryReset`, …) not yet sent.

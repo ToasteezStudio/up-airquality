@@ -1,25 +1,28 @@
 //! Minimal "fake Protect console": a TLS WebSocket server on :7442 that the
 //! adopted sensor dials back into. It negotiates the `ucp4` subprotocol,
 //! answers `timeSync`, records `readingEvent` payloads into shared state, and
-//! prints them.
+//! prints them. It also passes console -> device requests (see
+//! [`crate::control`]) to the sensor and routes the responses back.
 //!
 //! Confirmed live 2026-10-28: mutual TLS is NOT required (we present a server
 //! cert and do not request a client cert) and no cert fingerprint pinning is
 //! needed. See docs/PROTOCOL.md §4.
 
+use crate::control::{Controls, Request as DeviceRequest};
 use crate::model::Reading;
 use crate::proto::{decode_message, encode_message};
 use crate::state::{now_ms, Metrics};
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::ServerConfig;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::handshake::server::{
     Callback, ErrorResponse, Request, Response,
@@ -133,6 +136,7 @@ impl Callback for Ucp4Handshake {
 pub async fn serve(
     cert: Arc<ConsoleCert>,
     state: Arc<Metrics>,
+    controls: Arc<Controls>,
     allowed: Vec<IpAddr>,
 ) -> Result<()> {
     let acceptor = tls_acceptor(&cert)?;
@@ -170,9 +174,10 @@ pub async fn serve(
         };
         let acceptor = acceptor.clone();
         let state = state.clone();
+        let controls = controls.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(e) = handle_conn(acceptor, stream, peer, state).await {
+            if let Err(e) = handle_conn(acceptor, stream, peer, state, controls).await {
                 tracing::warn!(%peer, error = %e, "connection ended");
             }
         });
@@ -184,6 +189,7 @@ async fn handle_conn(
     stream: TcpStream,
     peer: SocketAddr,
     state: Arc<Metrics>,
+    controls: Arc<Controls>,
 ) -> Result<()> {
     tracing::info!(%peer, "device connected; starting TLS");
     let ident = Arc::new(Mutex::new(None));
@@ -212,29 +218,127 @@ async fn handle_conn(
         .unwrap_or_else(|| peer.ip().to_string());
     tracing::info!(%peer, sensor = %id, "ucp4 websocket established");
 
+    let mut requests = controls.register(&id);
+    let result = converse(&mut ws, &mut requests, &id, &peer, &state).await;
+    // Drop the receiver first: unregister only removes a closed link, so a
+    // newer connection from the same sensor keeps its own.
+    drop(requests);
+    controls.unregister(&id);
+    if !controls.is_connected(&id) {
+        state.set_connected(&id, false);
+    }
+    result
+}
+
+/// Pending console -> device requests, by request id: (action, reply).
+type Pending = HashMap<String, (&'static str, oneshot::Sender<Result<serde_json::Value>>)>;
+
+/// Read device messages and send queued requests until the connection ends.
+async fn converse(
+    ws: &mut Ws,
+    requests: &mut mpsc::Receiver<DeviceRequest>,
+    id: &str,
+    peer: &SocketAddr,
+    state: &Arc<Metrics>,
+) -> Result<()> {
+    let mut pending = Pending::new();
+    let mut announced = false;
+    let mut clock_set = false;
+    // Only traffic from the sensor moves the deadline; our own requests don't.
+    let mut deadline = tokio::time::Instant::now() + IDLE_TIMEOUT;
     loop {
-        let msg = match tokio::time::timeout(IDLE_TIMEOUT, ws.next()).await {
-            Ok(Some(msg)) => msg,
-            Ok(None) => break,
-            Err(_) => {
-                tracing::warn!(%peer, "no messages for {IDLE_TIMEOUT:?}; closing");
-                break;
-            }
-        };
-        match msg.context("ws read")? {
-            Message::Binary(buf) => {
-                if let Err(e) = on_binary(&mut ws, &buf, &id, &peer, &state).await {
-                    tracing::warn!(%peer, error = %e, "handling message");
+        tokio::select! {
+            next = tokio::time::timeout_at(deadline, ws.next()) => {
+                let msg = match next {
+                    Ok(Some(msg)) => {
+                        deadline = tokio::time::Instant::now() + IDLE_TIMEOUT;
+                        msg
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        tracing::warn!(%peer, "no messages for {IDLE_TIMEOUT:?}; closing");
+                        break;
+                    }
+                };
+                match msg.context("ws read")? {
+                    Message::Binary(buf) => {
+                        if let Err(e) = on_binary(ws, &buf, id, peer, state, &mut pending, &mut clock_set).await {
+                            tracing::warn!(%peer, error = %e, "handling message");
+                        }
+                        // Report the sensor as connected once it has talked
+                        // to us, so requests sent on that signal are answered.
+                        if !announced {
+                            announced = true;
+                            state.set_connected(id, true);
+                        }
+                    }
+                    Message::Ping(p) => {
+                        let _ = ws.send(Message::Pong(p)).await;
+                    }
+                    Message::Close(_) => break,
+                    other => tracing::debug!(?other, "ignored non-binary frame"),
                 }
             }
-            Message::Ping(p) => {
-                let _ = ws.send(Message::Pong(p)).await;
-            }
-            Message::Close(_) => break,
-            other => tracing::debug!(?other, "ignored non-binary frame"),
+            Some(req) = requests.recv() => send_request(ws, req, id, &mut pending).await?,
         }
     }
     Ok(())
+}
+
+/// Send one console -> device request; its response is matched by id.
+async fn send_request(
+    ws: &mut Ws,
+    req: DeviceRequest,
+    id: &str,
+    pending: &mut Pending,
+) -> Result<()> {
+    // The caller timed out while this waited in the queue: it has reported a
+    // failure, so the sensor must not get the request after all.
+    if req.reply.is_closed() {
+        tracing::warn!(sensor = %id, action = req.action, "dropping request whose caller gave up");
+        return Ok(());
+    }
+    let req_id = uuid::Uuid::new_v4().to_string();
+    let head = serde_json::json!({
+        "timestamp": now_ms(), "id": req_id,
+        "type": "request", "action": req.action,
+    });
+    let buf = match encode_message(&head, &req.body) {
+        Ok(buf) => buf,
+        Err(e) => {
+            let _ = req.reply.send(Err(e));
+            return Ok(());
+        }
+    };
+    if let Err(e) = ws.send(Message::Binary(buf)).await {
+        let _ = req
+            .reply
+            .send(Err(anyhow!("sending {} failed: {e}", req.action)));
+        return Err(e).context("ws write");
+    }
+    tracing::info!(sensor = %id, action = req.action, body = %req.body, "sent request");
+    // Requests whose caller gave up (timed out) are dropped here.
+    pending.retain(|_, (_, reply)| !reply.is_closed());
+    pending.insert(req_id, (req.action, req.reply));
+    Ok(())
+}
+
+/// Head of a response to a device request. The device ignores a response
+/// without a success code: a `timeSync` answer lacking one leaves its clock
+/// unset (1970).
+fn response_head(id: &str, action: &str) -> serde_json::Value {
+    let mut head = ack_head(id, action);
+    head["errorCode"] = serde_json::json!(0);
+    head["error"] = serde_json::json!("Success [0]");
+    head
+}
+
+/// A response head without a success code, which the device ignores.
+fn ack_head(id: &str, action: &str) -> serde_json::Value {
+    serde_json::json!({
+        "timestamp": now_ms(), "id": id,
+        "type": "response", "action": action,
+    })
 }
 
 type Ws = tokio_tungstenite::WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>>;
@@ -245,23 +349,44 @@ async fn on_binary(
     id: &str,
     peer: &SocketAddr,
     state: &Arc<Metrics>,
+    pending: &mut Pending,
+    clock_set: &mut bool,
 ) -> Result<()> {
     let msg = decode_message(buf)?;
     let action = msg.action().unwrap_or("");
     let name = msg.name().unwrap_or("");
     tracing::debug!(head = %msg.head, "rx");
 
+    if msg.msg_type() == Some("response") {
+        if let Some((action, reply)) = msg.id().and_then(|req_id| pending.remove(req_id)) {
+            tracing::info!(sensor = %id, action, head = %msg.head, "response");
+            let _ = reply.send(Ok(msg.head));
+            return Ok(());
+        }
+    }
+
     match (action, name) {
         ("timeSync", _) | (_, "timeSync") => {
-            let t0 = msg.body.get("t0").cloned().unwrap_or(serde_json::json!(0));
+            let t0 = msg.body.get("t0").cloned();
             let now = now_ms();
-            let head = serde_json::json!({
-                "timestamp": now, "id": msg.id().unwrap_or(""),
-                "type": "response", "action": "timeSync",
-            });
+            // The device asks again after every setConfig. Only the first
+            // answer per connection sets its clock: when answers to a burst of
+            // requests are applied, the device clock can step back while a
+            // later request is in flight, its round trip comes out negative,
+            // and the clock jumps ~2^63 us ahead (seen on 1.0.12). Later
+            // requests get an answer it ignores.
+            let req_id = msg.id().unwrap_or("");
+            let sets_clock = !*clock_set && t0.is_some();
+            let head = if sets_clock {
+                response_head(req_id, "timeSync")
+            } else {
+                ack_head(req_id, "timeSync")
+            };
+            let t0 = t0.unwrap_or(serde_json::json!(0));
             let body = serde_json::json!({ "t0": t0, "t1": now, "t2": now });
             ws.send(Message::Binary(encode_message(&head, &body)?))
                 .await?;
+            *clock_set |= sets_clock;
             tracing::info!("answered timeSync");
         }
         (_, "readingEvent") | ("readingEvent", _) => {
@@ -272,12 +397,13 @@ async fn on_binary(
         (_, "alertEvent") | ("alertEvent", _) => {
             println!("ALERT    {}", msg.body);
         }
+        // The status LED starting/stopping after a locate request.
+        (_, "locateEvent") => {
+            tracing::debug!(sensor = %id, body = %msg.body, "locate event");
+        }
         _ => {
             if msg.msg_type() == Some("request") {
-                let head = serde_json::json!({
-                    "timestamp": now_ms(), "id": msg.id().unwrap_or(""),
-                    "type": "response", "action": action,
-                });
+                let head = response_head(msg.id().unwrap_or(""), action);
                 ws.send(Message::Binary(encode_message(
                     &head,
                     &serde_json::json!({}),
